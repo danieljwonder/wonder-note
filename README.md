@@ -15,9 +15,9 @@ Four pages, changed with the up and down buttons:
 
 | Page | Shows | Touch |
 |---|---|---|
-| Home | Day and date, next timer, open shopping items, light state, last voice exchange | None |
+| Home | Day and date, next timer, open shopping items, light state, last voice exchange | Tap a light to toggle it |
 | Shopping | Open items from one Home Assistant to-do list | Tap the circle to complete an item |
-| Lights | Two lights or light groups | Tap a row to toggle; third row turns both off |
+| Lights | Two lights or light groups | Tap a row to toggle; third row turns both off, or both on when both are off |
 | Timers | Running voice timers, shown as the time they end | None |
 
 Voice: press OK, speak, and the request goes to the Home Assistant Assist

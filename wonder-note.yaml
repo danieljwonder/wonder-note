@@ -498,10 +498,21 @@ touchscreen:
                 id(pending_entities) = "${light_b}";
                 id(pending_service) = "light.toggle";
               } else {
+                // Third row: anything on -> all off; everything off -> all on.
+                bool any_on = (id(ls_a).has_state() && id(ls_a).state == "on")
+                    || (id(ls_b).has_state() && id(ls_b).state == "on");
                 id(pending_entities) = "${light_a},${light_b}";
-                id(pending_service) = "light.turn_off";
+                id(pending_service) = any_on ? "light.turn_off" : "light.turn_on";
               }
               ESP_LOGI("lights", "tap row %d", row);
+            }
+          } else if (page == id(page_main)) {
+            // KEEP IN SYNC with page_main: the LIGHTS band is y 358..476,
+            // left half is light A, right half is light B.
+            if (y >= 358 && y < 476) {
+              id(pending_entities) = (x < 240) ? "${light_a}" : "${light_b}";
+              id(pending_service) = "light.toggle";
+              ESP_LOGI("lights", "home tap %s", x < 240 ? "a" : "b");
             }
           } else if (page == id(page_shopping)) {
             // Check-off circles on the right edge. Geometry mirrors the page
@@ -1005,6 +1016,7 @@ display:
 
           // LIGHTS: filled dot = on, ring = off, slashed = unavailable.
           it.printf(24, 374, id(font_small), COLOR_OFF, "LIGHTS");
+          it.printf(456, 374, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "tap to switch");
           {
             text_sensor::TextSensor *ls[2] = {id(ls_a), id(ls_b)};
             static const char *NAMES[2] = {"${light_a_label}", "${light_b_label}"};
@@ -1108,7 +1120,10 @@ display:
           it.printf(24, 18, id(font_medium), COLOR_OFF, "Lights");
           it.line(20, 62, 460, 62, COLOR_OFF);
           text_sensor::TextSensor *ls[2] = {id(ls_a), id(ls_b)};
-          static const char *NAMES[3] = {"${light_a_label}", "${light_b_label}", "All off"};
+          bool any_on = (ls[0]->has_state() && ls[0]->state == "on")
+              || (ls[1]->has_state() && ls[1]->state == "on");
+          const char *NAMES[3] = {"${light_a_label}", "${light_b_label}",
+                                  any_on ? "All off" : "All on"};
           for (int i = 0; i < 3; i++) {
             int top = 90 + i * 190;
             it.rectangle(20, top, 440, 170, COLOR_OFF);

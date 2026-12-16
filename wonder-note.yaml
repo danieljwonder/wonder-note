@@ -537,6 +537,8 @@ touchscreen:
           } else if (page == id(page_timers)) {
             // KEEP IN SYNC with page_timers: 3x2 button grid, left x=20,
             // pitch 150, width 140; top y=556, pitch 98, height 90.
+            // Timer rows: top y=90, pitch 152, up to three. Tap to cancel.
+            if (y >= 90 && y < 546) id(pending_cancel_row) = (y - 90) / 152;
             if (x >= 20 && y >= 556 && y < 752) {
               int col = (x - 20) / 150, row = (y - 556) / 98;
               if (col < 3 && (x - 20) % 150 < 140 && (y - 556) % 98 < 90) {
@@ -589,6 +591,60 @@ touchscreen:
                 brightness: 40%
             - delay: 60ms
             - light.turn_off: buzzer
+      # A tap on a running timer: cancel it. Rows are counted the same way
+      # the Timers page draws them (only timers with time left).
+      - if:
+          condition:
+            lambda: 'return id(pending_cancel_row) >= 0;'
+          then:
+            - lambda: |-
+                int want = id(pending_cancel_row);
+                id(pending_cancel_row) = -1;
+                id(cancel_hit) = false;
+                auto now = id(rtc_time).now();
+                if (!now.is_valid()) return;
+                std::string out, line;
+                int row = 0;
+                for (char ch : id(timers_state) + std::string("\n")) {
+                  if (ch != '\n') { line += ch; continue; }
+                  if (line.empty()) continue;
+                  size_t p0 = line.find('|');
+                  size_t p = line.rfind('|');
+                  bool valid = p0 != std::string::npos && p != p0;
+                  bool live = valid && atol(line.c_str() + p + 1) > (long) now.timestamp;
+                  if (live && row++ == want) {
+                    id(cancel_hit) = true;
+                    // A voice timer keeps running in Home Assistant; remember
+                    // its id so it stays hidden and does not ring.
+                    if (line.rfind("local", 0) != 0)
+                      id(muted_timers) += line.substr(0, p0) + "\n";
+                  } else {
+                    out += line + "\n";
+                  }
+                  line.clear();
+                }
+                id(timers_state) = out;
+            - if:
+                condition:
+                  lambda: 'return id(cancel_hit);'
+                then:
+                  - light.turn_on:
+                      id: buzzer
+                      brightness: 40%
+                  - delay: 60ms
+                  - light.turn_off: buzzer
+                  - delay: 90ms
+                  - light.turn_on:
+                      id: buzzer
+                      brightness: 40%
+                  - delay: 60ms
+                  - light.turn_off: buzzer
+                  - script.execute: rearm_sleep
+                  - if:
+                      condition:
+                        lambda: 'return !id(va).is_running();'
+                      then:
+                        - component.update: epaper_display
       # A quick-timer tap: add an on-device timer to the ledger.
       - if:
           condition:
@@ -872,6 +928,22 @@ globals:
     type: std::string
     restore_value: no
     initial_value: '""'
+  - id: pending_cancel_row
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: cancel_hit
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: muted_timers
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: timer_ring
+    type: bool
+    restore_value: no
+    initial_value: 'true'
   - id: pending_timer_min
     type: int
     restore_value: no
@@ -991,9 +1063,12 @@ voice_assistant:
           line.clear();
         }
         auto ts = id(rtc_time).now().timestamp;
-        out += timer.id + std::string("|")
-             + (timer.name.empty() ? std::string("Timer") : timer.name)
-             + "|" + std::to_string((unsigned long)(ts + timer.seconds_left)) + "\n";
+        // cancelled on the device: keep it hidden
+        bool muted = (std::string("\n") + id(muted_timers)).find("\n" + timer.id + "\n") != std::string::npos;
+        if (!muted)
+          out += timer.id + std::string("|")
+               + (timer.name.empty() ? std::string("Timer") : timer.name)
+               + "|" + std::to_string((unsigned long)(ts + timer.seconds_left)) + "\n";
         id(timers_state) = out;
   on_timer_cancelled:
     # IMPORTANT: without this handler a cancelled timer's line stays in
@@ -1023,7 +1098,20 @@ voice_assistant:
           line.clear();
         }
         id(timers_state) = out;
-    - script.execute: timer_alarm
+        // cancelled on the device: stay silent, and forget the id
+        std::string hay = std::string("\n") + id(muted_timers);
+        std::string needle = "\n" + timer.id + "\n";
+        size_t m = hay.find(needle);
+        id(timer_ring) = (m == std::string::npos);
+        if (m != std::string::npos) {
+          hay.erase(m + 1, needle.size() - 1);
+          id(muted_timers) = hay.substr(1);
+        }
+    - if:
+        condition:
+          lambda: 'return id(timer_ring);'
+        then:
+          - script.execute: timer_alarm
     - script.execute: rearm_sleep
     - if:
         condition:
@@ -1337,4 +1425,4 @@ display:
             it.printf(bx + 70, by + 45, id(font_medium), COLOR_OFF, TextAlign::CENTER, "%s", BTN[b]);
           }
           it.printf(24, 764, id(font_small), COLOR_OFF, "Timers  4/4");
-          it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "big time = when it ends");
+          it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "tap a timer to cancel");

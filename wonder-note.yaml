@@ -1,0 +1,1173 @@
+# =============================================================================
+# Wonder Note: Seeed reTerminal Sticky on ESPHome
+# Four touch pages (Home, Shopping, Lights, Timers) + push-to-talk voice.
+#
+# Derived from sira-fiinikkusu/reterminal-sticky-voice-companion (MIT),
+# commit 400286d, itself built on Seeed's official ESPHome hardware example.
+# Hardware bring-up (power latch, mic rail, fuel gauge, touch, deep sleep) is
+# kept as upstream. Changes here:
+#   - API encryption on; setup hotspot has a unique password; no Improv
+#   - Notes, board, agenda, weather and follow-up pages/actions removed
+#   - Lights page reduced to two real entities
+#   - Home page shows status, not a clock that goes stale on e-ink
+# =============================================================================
+
+# Defaults. Do not edit these for your own home: override them in a wrapper
+# file instead (see local.example.yaml).
+substitutions:
+  device_name: wonder-note
+  friendly_name: "Wonder Note"
+  setup_ssid: "Wonder-Note-Setup"
+  timezone: Etc/UTC
+
+  # ---- Home Assistant entities ---------------------------------------------
+  # Any Home Assistant to-do list.
+  shopping_todo_entity: todo.shopping_list
+  # A toggle helper: ON pins the device awake (for wireless updates).
+  stay_awake_entity: input_boolean.sticky_stay_awake
+  # Two lights (or light groups) for the Lights page.
+  light_a: light.example_lamp
+  light_a_label: "Lamp"
+  light_b: light.example_strip
+  light_b_label: "Strip"
+
+
+esphome:
+  includes:
+    - usb_jtag_release.h
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    # LATE — arm the sleep path unconditionally (a latched prevent with no
+    # later interaction would otherwise keep the device awake forever), pick
+    # the wake budget by wake cause, and paint on the ~30-min cadence.
+    - priority: -100
+      then:
+        - lambda: |-
+            auto cause = esp_sleep_get_wakeup_cause();
+            if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+              id(rearm_delay_ms) = 75000;         // sensor-only nap
+            } else if (cause == ESP_SLEEP_WAKEUP_EXT1) {
+              id(rearm_delay_ms) = 180000;        // human woke it
+            } else {
+              // Cold boot / reset / fresh flash: stay up long enough for
+              // Home Assistant to adopt the device.
+              id(rearm_delay_ms) = 900000;
+            }
+        - if:
+            condition:
+              lambda: |-
+                auto now_ts = id(rtc_time).now().timestamp;
+                return (long) now_ts - (long) id(last_sched_paint) >= 1700;
+            then:
+              - lambda: |-
+                  id(last_sched_paint) = id(rtc_time).now().timestamp;
+              - component.update: epaper_display
+        - script.execute: rearm_sleep
+    # EARLY (before the I2S driver): detach GPIO19/20 from the USB-Serial-JTAG
+    # peripheral. On a cold boot the pin mux lands with the mic; after a
+    # DEEP-SLEEP wake the USB function reclaims the pins and the PDM mic goes
+    # mute (symptom: every post-sleep-wake voice attempt returns
+    # stt-no-text-recognized). gpio_reset_pin returns them to the GPIO matrix so the I2S
+    # setup that follows gets real pins. The compiler warned about exactly
+    # these pins; now the warning is load-bearing documentation.
+    - priority: 800
+      then:
+        - lambda: |-
+            release_usb_jtag_pins();
+            // Mic power CLEAN CYCLE: during deep sleep GPIO38
+            // floats and the TPS22916 may leave the PDM mic half-powered in a
+            // bad state; force the rail LOW for 150ms so the mic truly resets
+            // before on_boot(600) powers it up fresh.
+            gpio_reset_pin(GPIO_NUM_38);
+            gpio_set_direction(GPIO_NUM_38, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_38, 0);
+            delay(150);
+    - priority: 600
+      then:
+        - output.turn_on: pwr_hold
+        - output.turn_on: pwr_lock
+        - switch.turn_on: touch_power_enable
+        - pcf8563.read_time:
+        - output.turn_on: bsp_sd_enable
+        # Turn on microphone power
+        - output.turn_on: mic_power_enable
+        # Remember whether a button (ext1) woke us — the ready chirp keys on it
+        - lambda: |-
+            if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
+              id(woke_by_button) = true;
+            }
+
+# ESP32-S3R8 — generic S3 board. Octal PSRAM may need a board that enables it,
+
+# or manual config; adjust if your build does not expose PSRAM.
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: ESP32S3
+  flash_size: 32MB
+  framework:
+    type: arduino
+    advanced:
+      enable_idf_experimental_features: true
+
+# 8 MB octal PSRAM (ESP32-S3R8). The display driver requires it.
+psram:
+  mode: octal
+  speed: 80MHz
+
+# Serial logging goes to the physical UART0 (CH343P bridge), not USB_CDC.
+logger:
+  hardware_uart: UART0
+  # ESPHome prints the hotspot password at boot and the home Wi-Fi password
+  # when it is saved on the setup page (only "hidden" with a terminal colour
+  # code). Keep both components at WARN so neither reaches the log.
+  logs:
+    wifi: WARN
+    captive_portal: WARN
+
+# =============================================================================
+# =============================================================================
+
+font:
+  - file: "gfonts://Inter@700"
+    id: font_small
+    size: 20
+  - file: "gfonts://Inter@700"
+    id: font_medium
+    size: 32
+  - file: "gfonts://Inter@700"
+    id: font_large
+    size: 48
+  - file: "gfonts://Inter@700"
+    id: font_xl
+    size: 84
+
+# SPI — shared by ePaper display and SD card
+spi:
+  clk_pin: GPIO13
+  mosi_pin: GPIO14
+  miso_pin: GPIO12
+
+# I2C sensor bus — SHT4x, PCF8563, BQ27220, LSM6DS3
+# GPIO0 is an ESP32-S3 strapping pin; keep this bus passive during boot.
+# I2C touch bus — GT911 touch controller
+i2c:
+  - id: i2c_sensor
+    scl: GPIO0
+    sda: GPIO1
+    frequency: 400kHz
+
+  - id: i2c_touch
+    scl: GPIO2
+    sda: GPIO3
+    frequency: 100kHz
+
+output:
+  # Power latch hold — must be HIGH or the device powers off
+  - platform: gpio
+    pin: GPIO45
+    id: pwr_hold
+
+  # Power lock — must be HIGH after boot
+  - platform: gpio
+    pin: GPIO46
+    id: pwr_lock
+  # Microphone power enable (TPS22916 load switch) — HIGH before recording
+  - platform: gpio
+    pin: GPIO38
+    id: mic_power_enable
+
+  - platform: ledc
+    pin: GPIO48
+    id: buzzer_pwm
+    frequency: 1000Hz
+
+  # BQ25616 charger enable (GPIO39, active LOW: LOW = charging enabled)
+  - platform: gpio
+    pin:
+      number: GPIO39
+      inverted: true
+    id: charge_enable
+
+  - platform: gpio
+    pin: GPIO10
+    id: bsp_sd_enable
+
+switch:
+  - platform: gpio
+    pin: GPIO42
+    id: touch_power_enable
+    internal: true
+    restore_mode: ALWAYS_ON
+    setup_priority: 1100
+
+
+sensor:
+  # SHT40 temperature & humidity (I2C @0x44)
+  - platform: sht4x
+    i2c_id: i2c_sensor
+    address: 0x44
+    temperature:
+      name: "Temperature"
+      id: temp_sensor
+    humidity:
+      name: "Relative Humidity"
+      id: hum_sensor
+    update_interval: 60s
+
+  # BQ27220 state-of-charge (I2C @0x55, register 0x2C)
+  - platform: template
+    id: battery_level
+    name: "Battery Level"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      uint8_t reg = 0x2C;
+      uint8_t raw[2] = {0, 0};
+      auto err = id(i2c_sensor).write_readv(0x55, &reg, 1, raw, 2);
+      if (err != esphome::i2c::ERROR_OK) {
+        return NAN;
+      }
+      return static_cast<float>(static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8));
+
+  # BQ27220 battery voltage in millivolts (register 0x08)
+  - platform: template
+    id: battery_voltage
+    name: "Battery Voltage"
+    unit_of_measurement: "mV"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      uint8_t reg = 0x08;
+      uint8_t raw[2] = {0, 0};
+      auto err = id(i2c_sensor).write_readv(0x55, &reg, 1, raw, 2);
+      if (err != esphome::i2c::ERROR_OK) {
+        return NAN;
+      }
+      return static_cast<float>(static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8));
+
+  # BQ27220 signed charge/discharge current in milliamps (register 0x0C)
+  - platform: template
+    id: battery_current
+    name: "Battery Current"
+    unit_of_measurement: "mA"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      uint8_t reg = 0x0C;
+      uint8_t raw[2] = {0, 0};
+      auto err = id(i2c_sensor).write_readv(0x55, &reg, 1, raw, 2);
+      if (err != esphome::i2c::ERROR_OK) {
+        return NAN;
+      }
+      uint16_t raw_value = static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8);
+      return static_cast<float>(static_cast<int16_t>(raw_value));
+
+binary_sensor:
+  # HA override: ON = never sleep (flip + press any button for OTA sessions)
+  - platform: homeassistant
+    id: stay_awake
+    entity_id: ${stay_awake_entity}
+    on_state:
+      then:
+        - if:
+            condition:
+              binary_sensor.is_on: stay_awake
+            then:
+              - deep_sleep.prevent: sleeper
+            else:
+              - script.execute: rearm_sleep
+  # UP button (GPIO5) — short beep
+  - platform: gpio
+    pin:
+      number: GPIO5
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    id: button_up
+    name: "Button UP"
+    # Page up: one page per press; presses during a refresh (1.8s window) or
+    # while voice is running are ignored so pages can't skip or starve audio.
+    on_press:
+      then:
+        - deep_sleep.prevent: sleeper
+        - lambda: 'id(rearm_delay_ms) = 180000;'
+        - script.execute: rearm_sleep
+        - if:
+            condition:
+              lambda: |-
+                return !id(va).is_running() && (millis() - id(last_page_ms)) > 1800;
+            then:
+              - lambda: 'id(last_page_ms) = millis();'
+              - light.turn_on:
+                  id: buzzer
+                  brightness: 30%
+              - delay: 80ms
+              - light.turn_off: buzzer
+              - display.page.show_previous: epaper_display
+              - component.update: epaper_display
+
+  # DOWN button (GPIO6) — short beep
+  - platform: gpio
+    pin:
+      number: GPIO6
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    id: button_down
+    name: "Button DOWN"
+    # Page down: same gate as page up (see comment there).
+    on_press:
+      then:
+        - deep_sleep.prevent: sleeper
+        - lambda: 'id(rearm_delay_ms) = 180000;'
+        - script.execute: rearm_sleep
+        - if:
+            condition:
+              lambda: |-
+                return !id(va).is_running() && (millis() - id(last_page_ms)) > 1800;
+            then:
+              - lambda: 'id(last_page_ms) = millis();'
+              - light.turn_on:
+                  id: buzzer
+                  brightness: 30%
+              - delay: 80ms
+              - light.turn_off: buzzer
+              - display.page.show_next: epaper_display
+              - component.update: epaper_display
+
+  # OK / Power button (GPIO4) — also deep-sleep wake source
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    id: button_ok
+    name: "Button OK"
+    # Press once to talk to the assistant; voice-activity detection ends the
+    # capture naturally (a manual stop CANCELS the pipeline and eats the
+    # audio). Press again mid-listen to cancel.
+    on_press:
+      then:
+        - deep_sleep.prevent: sleeper
+        - lambda: 'id(rearm_delay_ms) = 180000;'
+        - script.execute: rearm_sleep
+        - if:
+            condition:
+              lambda: 'return id(va).is_running();'
+            then:
+              - voice_assistant.stop:
+            else:
+              - light.turn_on:
+                  id: buzzer
+                  brightness: 40%
+              - delay: 120ms
+              - light.turn_off: buzzer
+              - voice_assistant.start:
+
+  # Charging state inferred from BQ27220 current (>20mA means charging)
+  - platform: template
+    id: charging
+    name: "Battery Charging"
+    lambda: |-
+      if (isnan(id(battery_current).state)) {
+        return false;
+      }
+      // On external power: USB carries the load, so battery current sits at
+      // ~0 (topped off) or positive (charging). An unplugged unit always
+      // draws visibly negative current. The stock >20mA check read "off"
+      // during top-off, which looks broken on a docked device.
+      return id(battery_current).state >= -5.0f;
+
+light:
+  # Buzzer wrapped as a "light": brightness = volume
+  - platform: monochromatic
+    output: buzzer_pwm
+    name: "Buzzer"
+    id: buzzer
+    default_transition_length: 0s
+
+time:
+  # PCF8563 at I2C address 0x51. Read on boot; HA sync writes back.
+  - platform: pcf8563
+    i2c_id: i2c_sensor
+    id: rtc_time
+    address: 0x51
+    update_interval: never
+    timezone: ${timezone}
+
+  - platform: homeassistant
+    timezone: ${timezone}
+    on_time_sync:
+      then:
+        - pcf8563.write_time:
+
+
+# Home Assistant native API, encrypted. No custom actions are exposed.
+api:
+  encryption:
+    key: !secret api_encryption_key
+  on_client_connected:
+    - script.execute: fetch_shopping
+    - if:
+        condition:
+          lambda: 'return id(woke_by_button);'
+        then:
+          - lambda: 'id(woke_by_button) = false;'
+          - light.turn_on:
+              id: buzzer
+              brightness: 60%
+          - delay: 90ms
+          - light.turn_off: buzzer
+          - delay: 90ms
+          - light.turn_on:
+              id: buzzer
+              brightness: 60%
+          - delay: 90ms
+          - light.turn_off: buzzer
+
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Wi-Fi is entered on the device's own setup page, not compiled in. With no
+# saved network (or when it cannot be reached) the Sticky raises this hotspot;
+# its password comes from secrets.yaml and should be unique to your build. No serial
+# provisioning.
+wifi:
+  ap:
+    ssid: "${setup_ssid}"
+    password: !secret ap_password
+    ap_timeout: 1min
+
+captive_portal:
+
+
+
+# GT911 capacitive touch. Bound to the display so coordinates arrive rotated
+# into the portrait frame. Upstream found the y-axis mirrored on real hardware,
+# so tap hit-tests use 800 - y.
+touchscreen:
+  - platform: gt911
+    i2c_id: i2c_touch
+    id: sticky_touch
+    display: epaper_display
+    interrupt_pin: GPIO21
+    reset_pin: GPIO41
+    on_touch:
+      - deep_sleep.prevent: sleeper
+      - lambda: 'id(rearm_delay_ms) = 180000;'
+      - script.execute: rearm_sleep
+      - lambda: |-
+          id(touch_start_y) = touch.y;
+          id(touch_last_y) = touch.y;
+          id(touch_start_x) = touch.x;
+          id(touch_last_x) = touch.x;
+    on_update:
+      - lambda: |-
+          if (!touches.empty()) {
+            id(touch_last_y) = touches[0].y;
+            id(touch_last_x) = touches[0].x;
+          }
+    on_release:
+      - lambda: |-
+          int dy = id(touch_last_y) - id(touch_start_y);
+          int dx = id(touch_last_x) - id(touch_start_x);
+          if (dy <= -40 || dy >= 40 || dx <= -40 || dx >= 40) return;  // not a tap
+          int x = id(touch_start_x);
+          int y = 800 - id(touch_start_y);   // un-mirror
+          auto *page = id(epaper_display).get_active_page();
+          if (page == id(page_lights)) {
+            // KEEP IN SYNC with page_lights: three rows, top y=90, pitch 190,
+            // height 170, full width.
+            int row = (y - 90) / 190;
+            if (y >= 90 && row >= 0 && row < 3 && (y - 90) % 190 < 170) {
+              if (row == 0) {
+                id(pending_entities) = "${light_a}";
+                id(pending_service) = "light.toggle";
+              } else if (row == 1) {
+                id(pending_entities) = "${light_b}";
+                id(pending_service) = "light.toggle";
+              } else {
+                id(pending_entities) = "${light_a},${light_b}";
+                id(pending_service) = "light.turn_off";
+              }
+              ESP_LOGI("lights", "tap row %d", row);
+            }
+          } else if (page == id(page_shopping)) {
+            // Check-off circles on the right edge. Geometry mirrors the page
+            // draw: items at y=84 step 42, circle centre (436, y+10).
+            if (x >= 380 && id(shopping_known)) {
+              int idx = (y - 74) / 42;
+              if (idx >= 0 && idx < 15 && y >= 74) {
+                std::string all = id(shopping_items);
+                std::string line;
+                int n = 0;
+                for (size_t i = 0; i <= all.size(); i++) {
+                  char ch = i < all.size() ? all[i] : '\n';
+                  if (ch != '\n') { line += ch; continue; }
+                  if (!line.empty()) {
+                    if (n == idx) {
+                      id(pending_todo_item) = line;
+                      ESP_LOGI("shopping", "check off row %d", idx);
+                      break;
+                    }
+                    n++;
+                  }
+                  line.clear();
+                }
+              }
+            }
+          }
+      # A lights tap: call Home Assistant, chirp. The state mirror repaints.
+      # Needs "Allow the device to perform Home Assistant actions".
+      - if:
+          condition:
+            lambda: 'return !id(pending_entities).empty();'
+          then:
+            - homeassistant.action:
+                action: !lambda 'return id(pending_service);'
+                data:
+                  entity_id: !lambda 'return id(pending_entities);'
+            - lambda: |-
+                id(pending_entities).clear();
+                id(pending_service).clear();
+            - light.turn_on:
+                id: buzzer
+                brightness: 40%
+            - delay: 60ms
+            - light.turn_off: buzzer
+      # A shopping tap: complete the item in the to-do list.
+      - if:
+          condition:
+            lambda: 'return !id(pending_todo_item).empty();'
+          then:
+            - homeassistant.action:
+                action: todo.update_item
+                data:
+                  entity_id: ${shopping_todo_entity}
+                  item: !lambda 'return id(pending_todo_item);'
+                  status: completed
+            - lambda: 'id(pending_todo_item).clear();'
+            - delay: 1500ms
+            - script.execute: fetch_shopping
+            - light.turn_on:
+                id: buzzer
+                brightness: 40%
+            - delay: 60ms
+            - light.turn_off: buzzer
+
+# Deep sleep (battery survival): wake for run_duration, refresh, sleep.
+# ANY button (OK/UP/DOWN) wakes instantly — ESP32-S3 is ext1-only, ANY_LOW
+# fits the active-low buttons. Activity (any button press) holds the device
+# awake 3 minutes via rearm_sleep; the ${stay_awake_entity} helper in HA pins
+# it awake for OTA sessions. E-ink keeps the last frame while asleep.
+deep_sleep:
+  id: sleeper
+  # No run_duration: a fixed awake window put the device to sleep in the
+  # middle of Wi-Fi setup. Sleep is entered only by the rearm_sleep script.
+  # 15-min check-ins: sensors and board catch-up land quickly while the
+  # screen keeps its ~30-min repaint cadence via last_sched_paint.
+  sleep_duration: 15min
+  esp32_ext1_wakeup:
+    pins:
+      - number: GPIO4
+        mode: INPUT_PULLUP
+        allow_other_uses: true
+      - number: GPIO5
+        mode: INPUT_PULLUP
+        allow_other_uses: true
+      - number: GPIO6
+        mode: INPUT_PULLUP
+        allow_other_uses: true
+    mode: ANY_LOW
+
+
+script:
+  # Coalesced repaint: every draw is a full e-ink refresh, so bursts of state
+  # changes collapse into one paint, and never while the mic is streaming.
+  - id: soft_repaint
+    mode: restart
+    then:
+      - delay: 1500ms
+      - wait_until:
+          condition:
+            lambda: 'return !id(va).is_running();'
+          timeout: 20s
+      - component.update: epaper_display
+  # Ask Home Assistant for the open shopping items and keep their names.
+  - id: fetch_shopping
+    mode: restart
+    then:
+      - homeassistant.action:
+          action: todo.get_items
+          data:
+            entity_id: ${shopping_todo_entity}
+            status: needs_action
+          capture_response: true
+          on_success:
+            - lambda: |-
+                std::string out;
+                JsonArrayConst items = response["response"]["${shopping_todo_entity}"]["items"];
+                for (JsonObjectConst item : items) {
+                  const char *name = item["summary"] | "";
+                  if (name[0] == 0) continue;
+                  if (!out.empty()) out += "\n";
+                  out += name;
+                }
+                id(shopping_items) = out;
+                id(shopping_known) = true;
+            - script.execute: soft_repaint
+          on_error:
+            - logger.log: "shopping list fetch failed"
+  # Repaint once after the voice exchange has aged off the Home page.
+  - id: chat_expiry
+    mode: restart
+    then:
+      - delay: 65s
+      - script.execute: soft_repaint
+  # Timer alarm: three triple-beep bursts (unrolled; nested repeats collide
+  # in ESPHome codegen, per upstream).
+  - id: timer_alarm
+    mode: single
+    then:
+      - repeat:
+          count: 3
+          then:
+            - light.turn_on:
+                id: buzzer
+                brightness: 90%
+            - delay: 180ms
+            - light.turn_off: buzzer
+            - delay: 120ms
+            - light.turn_on:
+                id: buzzer
+                brightness: 90%
+            - delay: 180ms
+            - light.turn_off: buzzer
+            - delay: 120ms
+            - light.turn_on:
+                id: buzzer
+                brightness: 90%
+            - delay: 180ms
+            - light.turn_off: buzzer
+            - delay: 450ms
+  - id: rearm_sleep
+    mode: restart
+    then:
+      - delay: !lambda 'return id(rearm_delay_ms);'
+      # Hold awake while: the stay-awake helper is on, a timer is running, a
+      # voice session is live, or the unit is on external power. Stale timer
+      # lines (>120s past their end) are pruned each pass so the gate cannot
+      # wedge.
+      - while:
+          condition:
+            lambda: |-
+              bool docked = !isnan(id(battery_current).state)
+                  && id(battery_current).state >= -5.0f;
+              // Not on Wi-Fi yet (setup hotspot is up): stay awake for the
+              // first 30 minutes after boot so setup cannot be cut short.
+              bool setting_up = !wifi::global_wifi_component->is_connected()
+                  && millis() < 1800000;
+              return id(stay_awake).state || !id(timers_state).empty()
+                  || id(va).is_running() || docked || setting_up;
+          then:
+            - delay: 30s
+            - lambda: |-
+                if (id(timers_state).empty()) return;
+                auto now_ts = id(rtc_time).now().timestamp;
+                std::string out, line;
+                for (char ch : id(timers_state) + std::string("\n")) {
+                  if (ch != '\n') { line += ch; continue; }
+                  if (!line.empty()) {
+                    auto p = line.rfind('|');
+                    long end_ts = (p == std::string::npos) ? 0 : atol(line.c_str() + p + 1);
+                    if (end_ts + 120 > (long) now_ts) out += line + "\n";
+                  }
+                  line.clear();
+                }
+                id(timers_state) = out;
+      - deep_sleep.allow: sleeper
+      - deep_sleep.enter: sleeper
+
+
+# While a timer runs and the Timers page is showing, repaint once a minute so
+# the remaining time stays roughly honest. No other page self-refreshes.
+interval:
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return !id(timers_state).empty() && !id(va).is_running()
+                  && id(epaper_display).get_active_page() == id(page_timers);
+          then:
+            - component.update: epaper_display
+
+# I2S audio bus — onboard PDM microphone (lrclk pin doubles as PDM clock)
+i2s_audio:
+  i2s_lrclk_pin: GPIO19
+
+microphone:
+  - platform: i2s_audio
+    id: onboard_mic
+    adc_type: external
+    pdm: true
+    i2s_din_pin: GPIO20
+    channel: left
+    sample_rate: 16000
+    bits_per_sample: 16bit
+
+
+globals:
+  - id: va_query
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: va_reply
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: woke_by_button
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: last_page_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_chat_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: touch_start_y
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: touch_last_y
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: touch_start_x
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: touch_last_x
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: pending_service
+    type: std::string
+    restore_value: no
+  - id: pending_entities
+    type: std::string
+    restore_value: no
+  - id: pending_todo_item
+    type: std::string
+    restore_value: no
+  # Open shopping items, newline-separated, fetched from Home Assistant.
+  - id: shopping_items
+    type: std::string
+    restore_value: no
+  - id: shopping_known
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Timer ledger: one "id|name|end_epoch" line per running timer.
+  - id: timers_state
+    type: std::string
+    restore_value: no
+  # Wake budget (ms): 75s for sensor-only timer wakes, 3min for humans.
+  - id: rearm_delay_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '180000'
+  # Epoch of the last cadence paint; RTC-persisted across deep sleep.
+  - id: last_sched_paint
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+
+
+# Push-to-talk: press OK, speak, silence ends the capture. No wake word, so
+# the microphone only streams after a button press. The reply is drawn as text
+# (the device has a buzzer, not a speaker).
+voice_assistant:
+  id: va
+  microphone: onboard_mic
+  use_wake_word: false
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  volume_multiplier: 4.0
+  on_timer_started:
+    - deep_sleep.prevent: sleeper
+    - script.execute: rearm_sleep
+    - lambda: |-
+        // rebuild the ledger without this timer's line, then re-add it
+        std::string out, line;
+        std::string key = timer.id + std::string("|");
+        for (char ch : id(timers_state) + std::string("\n")) {
+          if (ch != '\n') { line += ch; continue; }
+          if (!line.empty() && line.rfind(key, 0) != 0) out += line + "\n";
+          line.clear();
+        }
+        auto ts = id(rtc_time).now().timestamp;
+        out += timer.id + std::string("|")
+             + (timer.name.empty() ? std::string("Timer") : timer.name)
+             + "|" + std::to_string((unsigned long)(ts + timer.seconds_left)) + "\n";
+        id(timers_state) = out;
+  on_timer_updated:
+    - lambda: |-
+        // rebuild the ledger without this timer's line, then re-add it
+        std::string out, line;
+        std::string key = timer.id + std::string("|");
+        for (char ch : id(timers_state) + std::string("\n")) {
+          if (ch != '\n') { line += ch; continue; }
+          if (!line.empty() && line.rfind(key, 0) != 0) out += line + "\n";
+          line.clear();
+        }
+        auto ts = id(rtc_time).now().timestamp;
+        out += timer.id + std::string("|")
+             + (timer.name.empty() ? std::string("Timer") : timer.name)
+             + "|" + std::to_string((unsigned long)(ts + timer.seconds_left)) + "\n";
+        id(timers_state) = out;
+  on_timer_cancelled:
+    # IMPORTANT: without this handler a cancelled timer's line stays in
+    # the ledger forever and wedges the sleep gate.
+    - lambda: |-
+        std::string out, line;
+        std::string key = timer.id + std::string("|");
+        for (char ch : id(timers_state) + std::string("\n")) {
+          if (ch != '\n') { line += ch; continue; }
+          if (!line.empty() && line.rfind(key, 0) != 0) out += line + "\n";
+          line.clear();
+        }
+        id(timers_state) = out;
+    - script.execute: rearm_sleep
+    - if:
+        condition:
+          lambda: 'return !id(va).is_running();'
+        then:
+          - component.update: epaper_display
+  on_timer_finished:
+    - lambda: |-
+        std::string out, line;
+        std::string key = timer.id + std::string("|");
+        for (char ch : id(timers_state) + std::string("\n")) {
+          if (ch != '\n') { line += ch; continue; }
+          if (!line.empty() && line.rfind(key, 0) != 0) out += line + "\n";
+          line.clear();
+        }
+        id(timers_state) = out;
+    - script.execute: timer_alarm
+    - script.execute: rearm_sleep
+    - if:
+        condition:
+          lambda: 'return !id(va).is_running();'
+        then:
+          - component.update: epaper_display
+  on_stt_end:
+    - lambda: |-
+        id(va_query) = x;
+        id(va_reply) = "...";
+        id(last_chat_ms) = millis();
+    - display.page.show: page_main
+    - script.execute: chat_expiry
+    - component.update: epaper_display
+  on_tts_start:
+    - lambda: |-
+        id(va_reply) = x;
+        id(last_chat_ms) = millis();
+    - script.execute: chat_expiry
+    - component.update: epaper_display
+  on_error:
+    - lambda: |-
+        id(va_reply) = std::string("(voice error: ") + code.c_str() + ")";
+        id(last_chat_ms) = millis();
+    - display.page.show: page_main
+    - script.execute: chat_expiry
+    - component.update: epaper_display
+
+
+text_sensor:
+  # The timer ledger, visible from Home Assistant. Empty = sleep gate clear.
+  - platform: template
+    name: "Timers Ledger"
+    icon: mdi:timer-sand
+    update_interval: 60s
+    lambda: |-
+      std::string s = id(timers_state);
+      if (s.size() > 250) s.resize(250);
+      return s;
+  # Light state mirrors, same order as the Lights page rows.
+  - platform: homeassistant
+    id: ls_a
+    entity_id: ${light_a}
+    on_value:
+      then:
+        - script.execute: soft_repaint
+  - platform: homeassistant
+    id: ls_b
+    entity_id: ${light_b}
+    on_value:
+      then:
+        - script.execute: soft_repaint
+  # The to-do entity's state is its open-item count. Any change refetches the
+  # item names straight from Home Assistant (no helper sensor needed).
+  - platform: homeassistant
+    id: todo_count
+    entity_id: ${shopping_todo_entity}
+    on_value:
+      then:
+        - script.execute: fetch_shopping
+
+
+display:
+  - platform: epaper_spi
+    id: epaper_display
+    model: seeed-reterminal-sticky
+    rotation: 90
+    # Never self-schedule: every draw is a full e-ink refresh. Paints are
+    # explicit (events, the Timers interval, and the ~30-min boot cadence).
+    update_interval: never
+    pages:
+      - id: page_main
+        lambda: |-
+          // ---- Home: PORTRAIT 480x800. COLOR_OFF is ink. ----
+          auto now = id(rtc_time).now();
+          if (now.is_valid()) {
+            it.strftime(24, 18, id(font_large), COLOR_OFF, "%A", now);
+            it.strftime(24, 78, id(font_medium), COLOR_OFF, "%d %B", now);
+            it.strftime(456, 86, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "as of %H:%M", now);
+          } else {
+            it.printf(24, 18, id(font_medium), COLOR_OFF, "Clock syncing...");
+          }
+          it.line(20, 130, 460, 130, COLOR_OFF);
+
+          // TIMERS: soonest running timer, shown as an end time so it stays
+          // true between refreshes.
+          it.printf(24, 146, id(font_small), COLOR_OFF, "TIMERS");
+          {
+            long best = 0; int running = 0;
+            if (!id(timers_state).empty() && now.is_valid()) {
+              std::string line;
+              for (char ch : id(timers_state) + std::string("\n")) {
+                if (ch != '\n') { line += ch; continue; }
+                auto p = line.rfind('|');
+                if (p != std::string::npos) {
+                  long endt = atol(line.c_str() + p + 1);
+                  if (endt > (long) now.timestamp) {
+                    running++;
+                    if (best == 0 || endt < best) best = endt;
+                  }
+                }
+                line.clear();
+              }
+            }
+            if (running > 0) {
+              auto endtime = ESPTime::from_epoch_local(best);
+              it.strftime(24, 174, id(font_large), COLOR_OFF, "ends %H:%M", endtime);
+              if (running > 1) {
+                it.printf(456, 190, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "+%d more", running - 1);
+              }
+            } else {
+              it.printf(24, 180, id(font_medium), COLOR_OFF, "None running");
+            }
+          }
+          it.line(20, 244, 460, 244, COLOR_OFF);
+
+          // SHOPPING: open item count.
+          it.printf(24, 260, id(font_small), COLOR_OFF, "SHOPPING");
+          {
+            int count = 0; bool known = id(shopping_known);
+            if (known) {
+              std::string s = id(shopping_items); std::string line;
+              for (char ch : s + std::string("\n")) {
+                if (ch != '\n') { line += ch; continue; }
+                if (!line.empty()) count++;
+                line.clear();
+              }
+            }
+            if (!known) it.printf(24, 288, id(font_large), COLOR_OFF, "--");
+            else if (count == 1) it.printf(24, 288, id(font_large), COLOR_OFF, "1 item");
+            else it.printf(24, 288, id(font_large), COLOR_OFF, "%d items", count);
+          }
+          it.line(20, 358, 460, 358, COLOR_OFF);
+
+          // LIGHTS: filled dot = on, ring = off, slashed = unavailable.
+          it.printf(24, 374, id(font_small), COLOR_OFF, "LIGHTS");
+          {
+            text_sensor::TextSensor *ls[2] = {id(ls_a), id(ls_b)};
+            static const char *NAMES[2] = {"${light_a_label}", "${light_b_label}"};
+            for (int i = 0; i < 2; i++) {
+              int cx = 44 + i * 228, cy = 430;
+              bool known = ls[i]->has_state();
+              bool on = known && ls[i]->state == "on";
+              bool unavail = !known || ls[i]->state == "unavailable";
+              if (on) it.filled_circle(cx, cy, 18, COLOR_OFF);
+              else { it.circle(cx, cy, 18, COLOR_OFF); it.circle(cx, cy, 17, COLOR_OFF); }
+              if (unavail) it.line(cx - 13, cy + 13, cx + 13, cy - 13, COLOR_OFF);
+              it.printf(cx + 30, cy - 18, id(font_medium), COLOR_OFF, "%s", NAMES[i]);
+            }
+          }
+          it.line(20, 476, 460, 476, COLOR_OFF);
+
+          // VOICE: the last exchange, for 60 seconds.
+          if (!id(va_query).empty() && (millis() - id(last_chat_ms)) < 60000) {
+            int vy = 492;
+            auto draw_wrapped = [&](const std::string &prefix, const std::string &text, int y_max) {
+              std::string full = prefix + text;
+              const int max_line = 38;
+              std::string line, word;
+              auto flush = [&]() {
+                if (!line.empty() && vy <= y_max) {
+                  it.printf(24, vy, id(font_small), COLOR_OFF, "%s", line.c_str());
+                  vy += 26;
+                }
+                line.clear();
+              };
+              for (size_t i = 0; i <= full.size(); i++) {
+                char ch = i < full.size() ? full[i] : ' ';
+                if (ch == ' ' || ch == '\n') {
+                  if ((int)(line.size() + word.size() + 1) > max_line) flush();
+                  if (!line.empty()) line += ' ';
+                  line += word; word.clear();
+                  if (ch == '\n') flush();
+                } else word += ch;
+              }
+              flush();
+            };
+            draw_wrapped("HEARD: ", id(va_query), 570);
+            vy += 8;
+            draw_wrapped("", id(va_reply), 730);
+          } else {
+            it.printf(240, 560, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press OK and speak");
+            it.printf(240, 596, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"add milk to the shopping list\"");
+            it.printf(240, 626, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"set a timer for ten minutes\"");
+            it.printf(240, 656, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"turn off the ${light_a_label}\"");
+          }
+
+          it.printf(24, 764, id(font_small), COLOR_OFF, "Home  1/4");
+          if (!isnan(id(battery_level).state)) {
+            it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT,
+                      "Battery %.0f%%", id(battery_level).state);
+          }
+      - id: page_shopping
+        lambda: |-
+          // ---- Shopping: KEEP IN SYNC with the touch hit-test. ----
+          it.printf(24, 18, id(font_medium), COLOR_OFF, "Shopping");
+          it.line(20, 62, 460, 62, COLOR_OFF);
+          int y = 84;
+          int count = 0, hidden = 0;
+          if (!id(shopping_known)) {
+            it.printf(24, 84, id(font_medium), COLOR_OFF, "Loading the list...");
+            count = -1;
+          } else if (!id(shopping_items).empty()) {
+            std::string items = id(shopping_items);
+            std::string line;
+            for (size_t i = 0; i <= items.size(); i++) {
+              char ch = i < items.size() ? items[i] : '\n';
+              if (ch != '\n') { line += ch; continue; }
+              if (!line.empty()) {
+                if (count < 15) {
+                  std::string shown = line;
+                  if (shown.size() > 22) shown = shown.substr(0, 21) + "...";
+                  it.printf(24, y, id(font_medium), COLOR_OFF, "%s", shown.c_str());
+                  it.circle(436, y + 10, 14, COLOR_OFF);
+                  it.circle(436, y + 10, 13, COLOR_OFF);
+                  y += 42;
+                  count++;
+                } else {
+                  hidden++;
+                }
+              }
+              line.clear();
+            }
+          }
+          if (count == 0) {
+            it.printf(24, 84, id(font_medium), COLOR_OFF, "Nothing on the list");
+          }
+          if (hidden > 0) {
+            it.printf(24, 724, id(font_small), COLOR_OFF, "+%d more in the app", hidden);
+          }
+          it.printf(24, 764, id(font_small), COLOR_OFF, "Shopping  2/4");
+          it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "tap circle = done");
+      - id: page_lights
+        lambda: |-
+          // ---- Lights: three full-width rows. KEEP IN SYNC with hit-test:
+          // top y=90, pitch 190, height 170.
+          it.printf(24, 18, id(font_medium), COLOR_OFF, "Lights");
+          it.line(20, 62, 460, 62, COLOR_OFF);
+          text_sensor::TextSensor *ls[2] = {id(ls_a), id(ls_b)};
+          static const char *NAMES[3] = {"${light_a_label}", "${light_b_label}", "All off"};
+          for (int i = 0; i < 3; i++) {
+            int top = 90 + i * 190;
+            it.rectangle(20, top, 440, 170, COLOR_OFF);
+            it.rectangle(21, top + 1, 438, 168, COLOR_OFF);
+            it.printf(48, top + 58, id(font_large), COLOR_OFF, "%s", NAMES[i]);
+            if (i < 2) {
+              int cx = 400, cy = top + 85;
+              bool known = ls[i]->has_state();
+              bool on = known && ls[i]->state == "on";
+              bool unavail = !known || ls[i]->state == "unavailable";
+              if (on) it.filled_circle(cx, cy, 30, COLOR_OFF);
+              else { it.circle(cx, cy, 30, COLOR_OFF); it.circle(cx, cy, 29, COLOR_OFF); }
+              if (unavail) it.line(cx - 21, cy + 21, cx + 21, cy - 21, COLOR_OFF);
+            }
+          }
+          it.printf(24, 764, id(font_small), COLOR_OFF, "Lights  3/4");
+          it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "tap a row");
+      - id: page_timers
+        lambda: |-
+          // ---- Timers: end time is the headline (it never goes stale);
+          // remaining time is as of the last paint.
+          auto now = id(rtc_time).now();
+          it.printf(24, 18, id(font_medium), COLOR_OFF, "Timers");
+          if (now.is_valid()) {
+            it.strftime(456, 26, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "as of %H:%M", now);
+          }
+          it.line(20, 62, 460, 62, COLOR_OFF);
+          int y = 90;
+          int shown = 0;
+          if (!id(timers_state).empty() && now.is_valid()) {
+            auto ts = now.timestamp;
+            std::string all = id(timers_state);
+            std::string line;
+            for (size_t i = 0; i <= all.size() && y <= 620; i++) {
+              char ch = i < all.size() ? all[i] : '\n';
+              if (ch != '\n') { line += ch; continue; }
+              if (line.empty()) continue;
+              size_t p0 = line.find('|');
+              size_t p = (p0 == std::string::npos) ? std::string::npos : line.rfind('|');
+              if (p0 == std::string::npos || p == p0) { line.clear(); continue; }
+              std::string name = line.substr(p0 + 1, p - p0 - 1);
+              long endt = atol(line.substr(p + 1).c_str());
+              long left = endt - (long) ts;
+              if (left > 0) {
+                if (name.size() > 18) name = name.substr(0, 17) + "...";
+                auto endtime = ESPTime::from_epoch_local(endt);
+                it.printf(24, y, id(font_small), COLOR_OFF, "%s", name.c_str());
+                it.strftime(24, y + 28, id(font_xl), COLOR_OFF, "%H:%M", endtime);
+                it.printf(456, y + 28, id(font_medium), COLOR_OFF, TextAlign::TOP_RIGHT, "%ld min left", (left + 59) / 60);
+                it.line(20, y + 136, 460, y + 136, COLOR_OFF);
+                y += 152;
+                shown++;
+              }
+              line.clear();
+            }
+          }
+          if (shown == 0) {
+            it.printf(240, 300, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "No timers running");
+            it.printf(240, 352, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press OK: \"set a timer for ten minutes\"");
+          }
+          it.printf(24, 764, id(font_small), COLOR_OFF, "Timers  4/4");
+          it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "big time = when it ends");

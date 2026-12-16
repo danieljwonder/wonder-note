@@ -1,0 +1,15 @@
+# Copy to local.yaml (git-ignored) and point it at your own Home Assistant
+# entities. Build local.yaml, not wonder-note.yaml.
+substitutions:
+  device_name: wonder-note
+  friendly_name: "Wonder Note"
+  setup_ssid: "Wonder-Note-Setup"
+  timezone: Europe/London
+  shopping_todo_entity: todo.shopping_list
+  light_a: light.living_room
+  light_a_label: "Lamps"
+  light_b: light.kitchen
+  light_b_label: "Kitchen"
+
+packages:
+  base: !include wonder-note.yaml

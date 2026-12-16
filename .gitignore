@@ -1,0 +1,11 @@
+secrets.yaml
+local.yaml
+local.*
+!local.example.yaml
+.esphome/
+out/
+upstream/
+build.log
+*.bin
+__pycache__/
+*.pyc

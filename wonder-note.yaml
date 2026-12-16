@@ -534,6 +534,18 @@ touchscreen:
               id(pending_service) = "light.toggle";
               ESP_LOGI("lights", "home tap %s", x < 240 ? "a" : "b");
             }
+          } else if (page == id(page_timers)) {
+            // KEEP IN SYNC with page_timers: 3x2 button grid, left x=20,
+            // pitch 150, width 140; top y=556, pitch 98, height 90.
+            if (x >= 20 && y >= 556 && y < 752) {
+              int col = (x - 20) / 150, row = (y - 556) / 98;
+              if (col < 3 && (x - 20) % 150 < 140 && (y - 556) % 98 < 90) {
+                static const int MINS[5] = {5, 10, 15, 30, 60};
+                int idx = row * 3 + col;
+                if (idx < 5) id(pending_timer_min) = MINS[idx];
+                else id(pending_custom_voice) = true;
+              }
+            }
           } else if (page == id(page_shopping)) {
             // Check-off circles on the right edge. Geometry mirrors the page
             // draw: items at y=84 step 42, circle centre (436, y+10).
@@ -577,6 +589,51 @@ touchscreen:
                 brightness: 40%
             - delay: 60ms
             - light.turn_off: buzzer
+      # A quick-timer tap: add an on-device timer to the ledger.
+      - if:
+          condition:
+            lambda: 'return id(pending_timer_min) > 0;'
+          then:
+            - lambda: |-
+                int mins = id(pending_timer_min);
+                id(pending_timer_min) = 0;
+                auto now = id(rtc_time).now();
+                if (!now.is_valid()) return;
+                std::string name = mins == 60 ? std::string("1 hour")
+                                              : std::to_string(mins) + " min";
+                id(timers_state) += "local" + std::to_string(millis()) + "|" + name + "|"
+                    + std::to_string((unsigned long) (now.timestamp + mins * 60)) + "\n";
+            - light.turn_on:
+                id: buzzer
+                brightness: 40%
+            - delay: 60ms
+            - light.turn_off: buzzer
+            - if:
+                condition:
+                  lambda: 'return !id(va).is_running();'
+                then:
+                  - component.update: epaper_display
+      # The Custom button: same as pressing OK (tap again when done speaking).
+      - if:
+          condition:
+            lambda: 'return id(pending_custom_voice);'
+          then:
+            - lambda: 'id(pending_custom_voice) = false;'
+            - if:
+                condition:
+                  lambda: 'return id(va).is_running();'
+                then:
+                  - script.execute: finish_speaking
+                else:
+                  - lambda: |-
+                      id(va_end_sent) = false;
+                      id(ok_press_ms) = millis();
+                  - light.turn_on:
+                      id: buzzer
+                      brightness: 40%
+                  - delay: 120ms
+                  - light.turn_off: buzzer
+                  - voice_assistant.start:
       # A shopping tap: complete the item in the to-do list.
       - if:
           condition:
@@ -750,6 +807,37 @@ script:
 # While a timer runs and the Timers page is showing, repaint once a minute so
 # the remaining time stays roughly honest. No other page self-refreshes.
 interval:
+  # On-device (quick button) timers: ring and drop them when they end. Voice
+  # timers are finished by Home Assistant instead.
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(timers_state).find("local") == std::string::npos) return;
+          auto now = id(rtc_time).now();
+          if (!now.is_valid()) return;
+          std::string out, line;
+          for (char ch : id(timers_state) + std::string("\n")) {
+            if (ch != '\n') { line += ch; continue; }
+            if (!line.empty()) {
+              auto p = line.rfind('|');
+              long end_ts = (p == std::string::npos) ? 0 : atol(line.c_str() + p + 1);
+              if (line.rfind("local", 0) == 0 && end_ts <= (long) now.timestamp) {
+                id(local_timer_fired) = true;
+              } else {
+                out += line + "\n";
+              }
+            }
+            line.clear();
+          }
+          id(timers_state) = out;
+      - if:
+          condition:
+            lambda: 'return id(local_timer_fired);'
+          then:
+            - lambda: 'id(local_timer_fired) = false;'
+            - script.execute: timer_alarm
+            - script.execute: rearm_sleep
+            - script.execute: soft_repaint
   - interval: 60s
     then:
       - if:
@@ -784,6 +872,18 @@ globals:
     type: std::string
     restore_value: no
     initial_value: '""'
+  - id: pending_timer_min
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: pending_custom_voice
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: local_timer_fired
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   - id: va_end_sent
     type: bool
     restore_value: no
@@ -1201,7 +1301,7 @@ display:
             auto ts = now.timestamp;
             std::string all = id(timers_state);
             std::string line;
-            for (size_t i = 0; i <= all.size() && y <= 620; i++) {
+            for (size_t i = 0; i <= all.size() && y <= 400; i++) {
               char ch = i < all.size() ? all[i] : '\n';
               if (ch != '\n') { line += ch; continue; }
               if (line.empty()) continue;
@@ -1225,8 +1325,16 @@ display:
             }
           }
           if (shown == 0) {
-            it.printf(240, 300, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "No timers running");
-            it.printf(240, 352, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press OK: \"set a timer for ten minutes\"");
+            it.printf(240, 260, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "No timers running");
+            it.printf(240, 312, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Tap a time below, or Custom and say how long");
+          }
+          // Quick-start buttons. KEEP IN SYNC with the touch hit-test.
+          static const char *BTN[6] = {"5 min", "10 min", "15 min", "30 min", "1 hour", "Custom"};
+          for (int b = 0; b < 6; b++) {
+            int bx = 20 + (b % 3) * 150, by = 556 + (b / 3) * 98;
+            it.rectangle(bx, by, 140, 90, COLOR_OFF);
+            it.rectangle(bx + 1, by + 1, 138, 88, COLOR_OFF);
+            it.printf(bx + 70, by + 45, id(font_medium), COLOR_OFF, TextAlign::CENTER, "%s", BTN[b]);
           }
           it.printf(24, 764, id(font_small), COLOR_OFF, "Timers  4/4");
           it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "big time = when it ends");

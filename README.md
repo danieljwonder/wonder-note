@@ -20,8 +20,10 @@ Four pages, changed with the up and down buttons:
 | Lights | Two lights or light groups | Tap a row to toggle; third row turns both off, or both on when both are off |
 | Timers | Running voice timers, shown as the time they end | None |
 
-Voice: press OK, speak, and the request goes to the Home Assistant Assist
-pipeline you choose for the device. The reply is drawn as text. The Sticky
+Voice: press OK, speak, then press OK again (or hold OK while speaking and
+let go). The request goes to the Home Assistant Assist pipeline you choose
+for the device. If you do nothing, it ends when Home Assistant hears
+silence, which does not happen in a room with a television on. The reply is drawn as text. The Sticky
 has a buzzer, not a speaker, so there is no spoken reply. There is no wake
 word: the microphone streams only after a button press.
 
@@ -80,9 +82,7 @@ shopping list display, Wi-Fi setup through the hotspot, and adoption in Home
 Assistant with encryption.
 
 Not yet confirmed: battery life and deep-sleep behaviour, timers, and
-completing shopping items by touch. Voice capture works, but with a
-television on in the room it does not detect the end of speech and keeps
-listening.
+completing shopping items by touch.
 
 Every repaint is a full e-paper refresh. Partial refresh is untested.
 

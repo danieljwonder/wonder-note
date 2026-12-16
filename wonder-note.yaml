@@ -352,9 +352,11 @@ binary_sensor:
       allow_other_uses: true
     id: button_ok
     name: "Button OK"
-    # Press once to talk to the assistant; voice-activity detection ends the
-    # capture naturally (a manual stop CANCELS the pipeline and eats the
-    # audio). Press again mid-listen to cancel.
+    # Press to talk. The request ends when Home Assistant hears silence, or
+    # sooner when you tell it you are done: press OK again, or hold OK while
+    # speaking and let go. "Done" sends an end-of-audio marker so what was
+    # captured is processed. (voice_assistant.stop would abort the request
+    # instead.) A third press cancels.
     on_press:
       then:
         - deep_sleep.prevent: sleeper
@@ -364,14 +366,32 @@ binary_sensor:
             condition:
               lambda: 'return id(va).is_running();'
             then:
-              - voice_assistant.stop:
+              - if:
+                  condition:
+                    lambda: 'return !id(va_end_sent);'
+                  then:
+                    - script.execute: finish_speaking
+                  else:
+                    - voice_assistant.stop:
             else:
+              - lambda: |-
+                  id(va_end_sent) = false;
+                  id(ok_press_ms) = millis();
               - light.turn_on:
                   id: buzzer
                   brightness: 40%
               - delay: 120ms
               - light.turn_off: buzzer
               - voice_assistant.start:
+    on_release:
+      then:
+        - if:
+            condition:
+              lambda: |-
+                return id(va).is_running() && !id(va_end_sent)
+                    && (millis() - id(ok_press_ms)) > 900;
+            then:
+              - script.execute: finish_speaking
 
   # Charging state inferred from BQ27220 current (>20mA means charging)
   - platform: template
@@ -640,6 +660,22 @@ script:
             - script.execute: soft_repaint
           on_error:
             - logger.log: "shopping list fetch failed"
+  # Tell Home Assistant the speaker has finished: an end-of-audio marker, so
+  # the audio captured so far is transcribed and acted on.
+  - id: finish_speaking
+    mode: single
+    then:
+      - lambda: |-
+          auto *client = id(va).get_api_connection();
+          if (client == nullptr) return;
+          api::VoiceAssistantAudio msg;
+          msg.end = true;
+          if (client->send_message(msg)) id(va_end_sent) = true;
+      - light.turn_on:
+          id: buzzer
+          brightness: 40%
+      - delay: 50ms
+      - light.turn_off: buzzer
   # Repaint once after the voice exchange has aged off the Home page.
   - id: chat_expiry
     mode: restart
@@ -748,6 +784,14 @@ globals:
     type: std::string
     restore_value: no
     initial_value: '""'
+  - id: va_end_sent
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: ok_press_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   - id: woke_by_button
     type: bool
     restore_value: no
@@ -1062,7 +1106,7 @@ display:
             vy += 8;
             draw_wrapped("", id(va_reply), 730);
           } else {
-            it.printf(240, 560, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press OK and speak");
+            it.printf(240, 560, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press OK, speak, press OK again");
             it.printf(240, 596, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"add milk to the shopping list\"");
             it.printf(240, 626, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"set a timer for ten minutes\"");
             it.printf(240, 656, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "\"turn off the ${light_a_label}\"");

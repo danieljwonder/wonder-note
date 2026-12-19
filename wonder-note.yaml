@@ -54,11 +54,22 @@ esphome:
               // Home Assistant to adopt the device.
               id(rearm_delay_ms) = 900000;
             }
+            // Face: a timer check-in keeps the sleep screen that is already
+            // on the glass; a button (or a cold boot) brings up Home.
+            auto now = id(rtc_time).now();
+            if (cause == ESP_SLEEP_WAKEUP_TIMER && id(asleep_face)) {
+              id(epaper_display).show_page(id(page_sleep));
+              // repaint the sleep screen only when the date has changed
+              id(boot_paint) = now.is_valid() && now.day_of_year != id(face_day);
+              if (id(boot_paint)) id(face_day) = now.day_of_year;
+            } else {
+              id(boot_paint) = id(asleep_face)
+                  || (long) now.timestamp - (long) id(last_sched_paint) >= 1700;
+              id(asleep_face) = false;
+            }
         - if:
             condition:
-              lambda: |-
-                auto now_ts = id(rtc_time).now().timestamp;
-                return (long) now_ts - (long) id(last_sched_paint) >= 1700;
+              lambda: 'return id(boot_paint);'
             then:
               - lambda: |-
                   id(last_sched_paint) = id(rtc_time).now().timestamp;
@@ -300,6 +311,7 @@ binary_sensor:
         - deep_sleep.prevent: sleeper
         - lambda: 'id(rearm_delay_ms) = 180000;'
         - script.execute: rearm_sleep
+        - script.execute: wake_face
         - if:
             condition:
               lambda: |-
@@ -311,7 +323,10 @@ binary_sensor:
                   brightness: 30%
               - delay: 80ms
               - light.turn_off: buzzer
-              - display.page.show_previous: epaper_display
+              - lambda: |-
+                  id(epaper_display).show_prev_page();
+                  if (id(epaper_display).get_active_page() == id(page_sleep))
+                    id(epaper_display).show_prev_page();
               - component.update: epaper_display
 
   # DOWN button (GPIO6) — short beep
@@ -329,6 +344,7 @@ binary_sensor:
         - deep_sleep.prevent: sleeper
         - lambda: 'id(rearm_delay_ms) = 180000;'
         - script.execute: rearm_sleep
+        - script.execute: wake_face
         - if:
             condition:
               lambda: |-
@@ -340,7 +356,10 @@ binary_sensor:
                   brightness: 30%
               - delay: 80ms
               - light.turn_off: buzzer
-              - display.page.show_next: epaper_display
+              - lambda: |-
+                  id(epaper_display).show_next_page();
+                  if (id(epaper_display).get_active_page() == id(page_sleep))
+                    id(epaper_display).show_next_page();
               - component.update: epaper_display
 
   # OK / Power button (GPIO4) — also deep-sleep wake source
@@ -362,27 +381,33 @@ binary_sensor:
         - deep_sleep.prevent: sleeper
         - lambda: 'id(rearm_delay_ms) = 180000;'
         - script.execute: rearm_sleep
+        - script.execute: wake_face
         - if:
             condition:
-              lambda: 'return id(va).is_running();'
+              # a press that only woke the screen does not start listening
+              lambda: 'return id(last_wake_ms) == 0 || (millis() - id(last_wake_ms)) > 500;'
             then:
-              - if:
-                  condition:
-                    lambda: 'return !id(va_end_sent);'
-                  then:
-                    - script.execute: finish_speaking
-                  else:
-                    - voice_assistant.stop:
-            else:
-              - lambda: |-
-                  id(va_end_sent) = false;
-                  id(ok_press_ms) = millis();
-              - light.turn_on:
-                  id: buzzer
-                  brightness: 40%
-              - delay: 120ms
-              - light.turn_off: buzzer
-              - voice_assistant.start:
+                - if:
+                    condition:
+                      lambda: 'return id(va).is_running();'
+                    then:
+                      - if:
+                          condition:
+                            lambda: 'return !id(va_end_sent);'
+                          then:
+                            - script.execute: finish_speaking
+                          else:
+                            - voice_assistant.stop:
+                    else:
+                      - lambda: |-
+                          id(va_end_sent) = false;
+                          id(ok_press_ms) = millis();
+                      - light.turn_on:
+                          id: buzzer
+                          brightness: 40%
+                      - delay: 120ms
+                      - light.turn_off: buzzer
+                      - voice_assistant.start:
     on_release:
       then:
         - if:
@@ -487,6 +512,7 @@ touchscreen:
       - deep_sleep.prevent: sleeper
       - lambda: 'id(rearm_delay_ms) = 180000;'
       - script.execute: rearm_sleep
+      - script.execute: wake_face
       - lambda: |-
           id(touch_start_y) = touch.y;
           id(touch_last_y) = touch.y;
@@ -503,6 +529,7 @@ touchscreen:
           int dy = id(touch_last_y) - id(touch_start_y);
           int dx = id(touch_last_x) - id(touch_start_x);
           if (dy <= -40 || dy >= 40 || dx <= -40 || dx >= 40) return;  // not a tap
+          if (id(last_wake_ms) != 0 && (millis() - id(last_wake_ms)) < 2500) return;  // that tap woke the screen
           int x = id(touch_start_x);
           int y = 800 - id(touch_start_y);   // un-mirror
           auto *page = id(epaper_display).get_active_page();
@@ -747,7 +774,27 @@ script:
           condition:
             lambda: 'return !id(va).is_running();'
           timeout: 20s
-      - component.update: epaper_display
+      # The sleep screen shows nothing live, so background data never repaints it.
+      - if:
+          condition:
+            lambda: 'return id(epaper_display).get_active_page() != id(page_sleep);'
+          then:
+            - component.update: epaper_display
+  # Leave the sleep screen: any button or touch brings Home back.
+  - id: wake_face
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(epaper_display).get_active_page() == id(page_sleep);'
+          then:
+            - lambda: |-
+                id(asleep_face) = false;
+                id(last_wake_ms) = millis();
+                id(last_page_ms) = millis();
+                id(last_sched_paint) = id(rtc_time).now().timestamp;
+            - display.page.show: page_main
+            - component.update: epaper_display
   # Ask Home Assistant for the open shopping items and keep their names.
   - id: fetch_shopping
     mode: restart
@@ -856,6 +903,22 @@ script:
                   line.clear();
                 }
                 id(timers_state) = out;
+      # Put the sleep screen on the glass first, so a sleeping device never
+      # looks like a live one. E-paper keeps it with no power.
+      - if:
+          condition:
+            lambda: 'return !id(asleep_face);'
+          then:
+            - display.page.show: page_sleep
+            - component.update: epaper_display
+            - delay: 1s
+            - wait_until:
+                condition:
+                  lambda: 'return !id(epaper_display).is_updating();'
+                timeout: 30s
+            - lambda: |-
+                id(asleep_face) = true;
+                id(face_day) = id(rtc_time).now().day_of_year;
       - deep_sleep.allow: sleeper
       - deep_sleep.enter: sleeper
 
@@ -1018,6 +1081,23 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '180000'
+  # True while the sleep screen is on the glass; survives deep sleep.
+  - id: asleep_face
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: face_day
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: boot_paint
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: last_wake_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   # Epoch of the last cadence paint; RTC-persisted across deep sleep.
   - id: last_sched_paint
     type: uint32_t
@@ -1426,3 +1506,14 @@ display:
           }
           it.printf(24, 764, id(font_small), COLOR_OFF, "Timers  4/4");
           it.printf(456, 764, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "tap a timer to cancel");
+      # Shown while the device is asleep. Not in the page cycle.
+      - id: page_sleep
+        lambda: |-
+          auto now = id(rtc_time).now();
+          if (now.is_valid()) {
+            it.strftime(240, 230, id(font_large), COLOR_OFF, TextAlign::TOP_CENTER, "%A", now);
+            it.strftime(240, 300, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "%d %B", now);
+          }
+          it.line(160, 372, 320, 372, COLOR_OFF);
+          it.printf(240, 404, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "Asleep");
+          it.printf(240, 460, id(font_small), COLOR_OFF, TextAlign::TOP_CENTER, "Press any button to wake");

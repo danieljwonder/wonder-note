@@ -20,6 +20,10 @@ Four pages, changed with the up and down buttons:
 | Lights | Two lights or light groups | Tap a row to toggle; third row turns both off, or both on when both are off |
 | Timers | Running timers, shown as the time they end | Quick-start buttons for 5, 10, 15, 30 and 60 minutes; Custom starts a voice request; tap a running timer to cancel it |
 
+On battery the device sleeps after three minutes without a press or touch
+and shows a sleep screen with the date. Touch cannot wake it: press any
+button, and Home comes back. On external power it stays awake.
+
 Voice: press OK, speak, then press OK again (or hold OK while speaking and
 let go). The request goes to the Home Assistant Assist pipeline you choose
 for the device. If you do nothing, it ends when Home Assistant hears
